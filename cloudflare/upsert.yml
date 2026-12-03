@@ -1,0 +1,72 @@
+---
+# Делает так, чтобы у cf_name была ровно одна A-запись: server_ip, DNS only, TTL 60.
+- name: Найти зону
+  include_tasks: find_zone.yml
+
+- name: Проверить, что зона домена доступна токену
+  assert:
+    that: cf_zone_id | length > 0
+    fail_msg: "Токен Cloudflare не видит зону для {{ cf_name }}. Добавьте домен в Zone Resources токена."
+    quiet: true
+
+- name: "Прочитать A-записи {{ cf_name }}"
+  uri:
+    url: "{{ cf_api }}/zones/{{ cf_zone_id }}/dns_records?type=A&name={{ cf_name | urlencode }}"
+    headers: "{{ cf_headers }}"
+  register: cf_records
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  no_log: true
+
+# Оставляем запись с нужным IP, а если такой нет — переписываем первую
+- name: Выбрать запись, которая останется
+  set_fact:
+    cf_keep: >-
+      {{ ((cf_records.json.result | selectattr('content', 'equalto', server_ip) | list)
+          + cf_records.json.result) | first | default({}) }}
+
+- name: Удалить лишние A-записи этого имени
+  uri:
+    url: "{{ cf_api }}/zones/{{ cf_zone_id }}/dns_records/{{ item }}"
+    method: DELETE
+    headers: "{{ cf_headers }}"
+  loop: "{{ cf_records.json.result | map(attribute='id') | reject('equalto', cf_keep.id | default('')) | list }}"
+  delegate_to: localhost
+  become: false
+  changed_when: true
+  register: cf_deleted
+  no_log: true
+
+- name: "Записать IP {{ server_ip }} в A-запись {{ cf_name }}"
+  uri:
+    url: "{{ cf_api }}/zones/{{ cf_zone_id }}/dns_records{{ '/' ~ cf_keep.id if cf_keep else '' }}"
+    method: "{{ 'PATCH' if cf_keep else 'POST' }}"
+    headers: "{{ cf_headers }}"
+    body_format: json
+    body:
+      type: A
+      name: "{{ cf_name }}"
+      content: "{{ server_ip }}"
+      ttl: 60
+      proxied: false
+  when: not cf_keep or cf_keep.content != server_ip or cf_keep.proxied or cf_keep.ttl != 60
+  delegate_to: localhost
+  become: false
+  changed_when: true
+  failed_when: false
+  register: cf_write
+  no_log: true
+
+- name: Проверить, что Cloudflare сохранил запись
+  assert:
+    that: cf_write.status == 200
+    fail_msg: >-
+      Cloudflare не сохранил запись {{ cf_name }} (HTTP {{ cf_write.status }}):
+      {{ (cf_write.json | default({})).errors | default([]) | map(attribute='message') | join('; ') }}
+    quiet: true
+  when: cf_write.status is defined
+
+- name: Запомнить, менялась ли запись
+  set_fact:
+    cf_dns_changed: "{{ cf_write is changed or cf_deleted is changed }}"

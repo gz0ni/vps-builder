@@ -9,6 +9,13 @@
     admin_email: "{{ lookup('env', 'ADMIN_EMAIL') }}"
     node_secret_key: "{{ lookup('env', 'NODE_SECRET_KEY') }}"
 
+    # Cloudflare (необязательно): без токена DNS настраивается вручную
+    server_ip: "{{ lookup('env', 'VPS_HOST') }}"
+    cloudflare_token: "{{ lookup('env', 'CLOUDFLARE_API_TOKEN') }}"
+    cf_api: https://api.cloudflare.com/client/v4
+    cf_headers:
+      Authorization: "Bearer {{ cloudflare_token }}"
+
     # docker-compose.yml из панели Remnawave
     docker_compose_content: |
       services:
@@ -39,6 +46,20 @@
           - admin_email | length > 0
           - node_secret_key | length > 0
         fail_msg: "Не заданы DOMAIN_NAME, ADMIN_EMAIL или NODE_SECRET_KEY. Запускайте через ./run.sh — переменные берутся из .env."
+
+    # DNS: A-запись домена должна указывать на этот сервер
+    - name: Проверить, что VPS_HOST — это IPv4-адрес
+      assert:
+        that: server_ip is match('^([0-9]{1,3}[.]){3}[0-9]{1,3}$')
+        fail_msg: "Для записи в Cloudflare VPS_HOST должен быть IPv4-адресом."
+        quiet: true
+      when: cloudflare_token | length > 0
+
+    - name: Настроить A-запись в Cloudflare
+      include_tasks: cloudflare/upsert.yml
+      vars:
+        cf_name: "{{ domain_name }}"
+      when: cloudflare_token | length > 0
 
     # Установка ПО
     - name: Установить btop, neovim, certbot, ufw и системные утилиты
@@ -91,15 +112,17 @@
         file_type: directory
       register: le_live_dirs
 
-    # Смена домена: удаляем сертификаты всех доменов, кроме DOMAIN_NAME
-    - name: Удалить SSL-сертификаты старого домена
-      command: certbot delete --cert-name {{ item }} --non-interactive
-      loop: "{{ le_live_dirs.files | map(attribute='path') | map('basename') | reject('equalto', domain_name) | list }}"
-
     - name: Проверить, существует ли уже сертификат
       stat:
         path: "/etc/letsencrypt/live/{{ domain_name }}/fullchain.pem"
       register: cert_file
+
+    - name: Подождать, пока новая DNS-запись разойдётся
+      pause:
+        seconds: 30
+      when:
+        - cf_dns_changed | default(false)
+        - not cert_file.stat.exists
 
     - name: Получить SSL сертификат (Certbot Standalone)
       command: >
@@ -110,6 +133,23 @@
         -m {{ admin_email }}
       when: not cert_file.stat.exists
       register: cert_issued
+
+    # Смена домена: убираем всё, что осталось от прежних доменов.
+    # Только после выпуска нового сертификата: при сбое повторный запуск ещё увидит старые имена.
+    - name: Составить список старых доменов
+      set_fact:
+        old_domains: "{{ le_live_dirs.files | map(attribute='path') | map('basename') | reject('equalto', domain_name) | list }}"
+
+    - name: Удалить A-записи старых доменов в Cloudflare
+      include_tasks: cloudflare/remove.yml
+      loop: "{{ old_domains }}"
+      loop_control:
+        loop_var: cf_name
+      when: cloudflare_token | length > 0
+
+    - name: Удалить SSL-сертификаты старого домена
+      command: certbot delete --cert-name {{ item }} --non-interactive
+      loop: "{{ old_domains }}"
 
     # Cron
     - name: Добавить автообновление сертификата и перезапуск ноды в Crontab

@@ -1,0 +1,33 @@
+---
+# Удаляет A-записи старого домена cf_name, но только те, что указывают на этот сервер.
+- name: Найти зону
+  include_tasks: find_zone.yml
+
+- name: Сообщить, что старую запись надо удалить вручную
+  debug:
+    msg: "Токен Cloudflare не видит зону для {{ cf_name }}: удалите старую запись вручную."
+  when: cf_zone_id | length == 0
+
+- name: "Прочитать A-записи старого домена {{ cf_name }}"
+  uri:
+    url: "{{ cf_api }}/zones/{{ cf_zone_id }}/dns_records?type=A&name={{ cf_name | urlencode }}"
+    headers: "{{ cf_headers }}"
+  register: cf_old_records
+  when: cf_zone_id | length > 0
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  no_log: true
+
+- name: "Удалить A-запись старого домена {{ cf_name }}"
+  uri:
+    url: "{{ cf_api }}/zones/{{ cf_zone_id }}/dns_records/{{ item }}"
+    method: DELETE
+    headers: "{{ cf_headers }}"
+  loop: >-
+    {{ cf_old_records.json.result | selectattr('content', 'equalto', server_ip) | map(attribute='id') | list }}
+  when: cf_zone_id | length > 0
+  delegate_to: localhost
+  become: false
+  changed_when: true
+  no_log: true

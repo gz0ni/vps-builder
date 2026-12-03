@@ -1,0 +1,26 @@
+---
+# Ищет зону Cloudflare для имени cf_name. Результат: cf_zone_id (пусто, если зона токену не видна).
+# Перебирает суффиксы от длинного к короткому: pl01.example.com, затем example.com.
+- name: "Запросить зоны Cloudflare для {{ cf_name }}"
+  uri:
+    url: "{{ cf_api }}/zones?name={{ cf_name.split('.')[item:] | join('.') | urlencode }}"
+    headers: "{{ cf_headers }}"
+  loop: "{{ range(cf_name.split('.') | length - 1) | list }}"
+  register: cf_zone_lookup
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  failed_when: false
+  no_log: true
+
+- name: Проверить, что Cloudflare принял токен
+  assert:
+    that: cf_zone_lookup.results | map(attribute='status') | reject('equalto', 200) | list | length == 0
+    fail_msg: >-
+      Cloudflare не принял запрос (HTTP {{ cf_zone_lookup.results | map(attribute='status') | unique | join(', ') }}).
+      Проверьте CLOUDFLARE_API_TOKEN в .env.
+    quiet: true
+
+- name: Запомнить зону
+  set_fact:
+    cf_zone_id: "{{ cf_zone_lookup.results | map(attribute='json.result') | flatten | map(attribute='id') | first | default('') }}"
